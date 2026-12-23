@@ -3,6 +3,7 @@
 Coverage targets:
 - normalize_text
 - extract_numbers_with_context
+- extract_stated_units
 - detect_unit_in_context
 - normalize_number_with_units
 - is_likely_year
@@ -18,6 +19,7 @@ import pytest
 from src.evaluation.reward import (
     normalize_text,
     extract_numbers_with_context,
+    extract_stated_units,
     detect_unit_in_context,
     normalize_number_with_units,
     is_likely_year,
@@ -115,6 +117,39 @@ class TestExtractNumbersWithContext:
         results = extract_numbers_with_context(text)
         _, ctx, _, _ = results[0]
         assert "million" in ctx
+
+
+# ===========================================================================
+# extract_stated_units
+# ===========================================================================
+
+class TestExtractStatedUnits:
+    @pytest.mark.parametrize("text,expected", [
+        ("543 million", ["million"]),
+        ("2 Trillions", ["trillion"]),
+        ("$1.2B", ["billion"]),
+        ("$1.2 bn", ["billion"]),
+        ("80k", ["thousand"]),
+        ("3T", ["trillion"]),
+        ("543-million", ["million"]),
+        ("**543** million", ["million"]),
+        ("12%", ["percent"]),
+        ("12 percent", ["percent"]),
+        ("543", [None]),
+        ("5 km", [None]),
+        ("5 months", [None]),
+        # Unit belongs to its own number, not to a neighbour
+        ("543 million, up from 2 billion", ["million", "billion"]),
+        ("10 and 20 million", [None, "million"]),
+        # Next sentence or line is not a unit
+        ("It was 543. Millions of people voted", [None]),
+        ("543\nBillions were spent", [None]),
+        ("543 million\nBillions were spent", ["million"]),
+        # "thousand million" means billion, so it is not read as "thousand"
+        ("1.5 thousand million", [None]),
+    ])
+    def test_stated_units(self, text, expected):
+        assert extract_stated_units(text) == expected
 
 
 # ===========================================================================
@@ -362,6 +397,49 @@ class TestFuzzyMatchAnswerUnits:
     def test_billion_match(self):
         is_correct, _ = fuzzy_match_answer("1.5 billion", "1.5 billion")
         assert is_correct is True
+
+
+class TestFuzzyMatchAnswerUnitMismatch:
+    @pytest.mark.parametrize("gt,pred", [
+        ("543 million", "543 billion"),
+        ("543 million", "543 thousand"),
+        ("$2.5 trillion", "$2.5 billion"),
+        ("543 million", "$543B"),
+        ("$543M", "$543K"),
+        ("12%", "12 million"),
+        ("543 million", "The total was **543** billion dollars"),
+        ("10 million and 20 million", "10 million and 20 billion"),
+    ])
+    def test_different_stated_units_fail(self, gt, pred):
+        # Must fail even at the loosest tolerance
+        is_correct, _ = fuzzy_match_answer(gt, pred, tolerance=0.10)
+        assert is_correct is False
+
+    @pytest.mark.parametrize("gt,pred", [
+        ("543 million", "$543M"),
+        ("543 million", "543 mn"),
+        ("1.2 billion", "$1.2bn"),
+        ("80 thousand", "80k"),
+        ("12%", "12 percent"),
+        # A unit missing on either side is still accepted
+        ("543 million", "543"),
+        ("543", "543 million"),
+        ("12%", "12"),
+        # Units of other numbers nearby must not interfere
+        ("543 million", "It was 543 million, up from 2 billion"),
+        ("543 million", "Not 543 billion but 543 million"),
+        ("10 and 20 million", "10 million and 20 million"),
+        ("1.5 billion", "1.5 thousand million"),
+        ("0 million", "0 billion"),
+    ])
+    def test_compatible_units_match(self, gt, pred):
+        is_correct, _ = fuzzy_match_answer(gt, pred, tolerance=0.0)
+        assert is_correct is True
+
+    def test_rationale_names_both_units(self):
+        _, rationale = fuzzy_match_answer("543 million", "543 billion")
+        assert "Unit mismatch" in rationale
+        assert "million" in rationale and "billion" in rationale
 
 
 class TestFuzzyMatchAnswerYearFiltering:

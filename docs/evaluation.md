@@ -66,14 +66,16 @@ Does the ground truth contain numbers?
 │   │   │
 │   │   ├── MULTIPLE (e.g., "10 and 20"):
 │   │   │   ALL ground truth numbers must appear in prediction
-│   │   │   Each within tolerance AND text must overlap
+│   │   │   Each within tolerance, stated units must agree, AND text must overlap
 │   │   │
 │   │   └── SINGLE (e.g., "4.2 million"):
 │   │       1. Extract base number + unit (4.2, "million")
 │   │       2. Filter year-like numbers (1900-2100) from prediction
 │   │          UNLESS ground truth itself is a year
 │   │       3. Find closest match within tolerance
-│   │       4. Check text overlap if GT has text
+│   │       4. If both sides state a unit, the units must agree
+│   │          ("543 million" vs "543 billion" → 0.0, vs "543" → OK)
+│   │       5. Check text overlap if GT has text
 │   │          ("March 1977" → month must match too)
 │   │
 │   └── NO: → 0.0
@@ -97,6 +99,14 @@ Does the ground truth contain numbers?
 "4.2 billion" → ("billion", 1e9)
 "543 million" → ("million", 1e6)
 "42"          → (None, 1.0)
+```
+
+**`extract_stated_units(text)`** — Unit written directly after each number, used to catch unit mismatches:
+```
+"543 million, up from 2 billion" → ["million", "billion"]
+"$1.2B"                          → ["billion"]
+"12%"                            → ["percent"]
+"42"                             → [None]
 ```
 
 **`normalize_number_with_units(number, context)`** — Returns base number + unit. Does NOT multiply: "543 million" → `(543, "million")`, not `543000000`.

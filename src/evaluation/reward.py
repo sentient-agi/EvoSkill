@@ -8,6 +8,20 @@ score = score_answer(ground_truth, predicted, tolerance)
 
 import re
 
+# Optional minus, digits, optional decimal part, optional %
+NUMBER_PATTERN = r'-?\d+\.?\d*%?'
+
+# Unit written directly after a number: "543 million", "543-million", "**543** million", "543M"
+STATED_UNIT_PATTERN = re.compile(
+    r'\**(?:-|[^\S\n]*)'
+    r'(?:(?P<trillion>trillions?|tn|t)|(?P<billion>billions?|bn|b)|(?P<million>millions?|mn|m)'
+    r'|(?P<thousand>thousands?|k)|(?P<percent>percent(?:age)?))\b'
+    # "thousand million" is a billion, so don't read it as "thousand"
+    r'(?![^\S\n]+(?:thousand|million|billion|trillion)\b)',
+    re.IGNORECASE,
+)
+
+
 def normalize_text(text: str) -> str:
     """
     Normalize text for consistent parsing.
@@ -49,10 +63,7 @@ def extract_numbers_with_context(text: str) -> list[tuple[float, str, bool, bool
     numbers_with_context = []
 
     # Match negative numbers, decimals, and percentages
-    # Pattern: optional minus, digits, optional decimal part, optional %
-    pattern = r'-?\d+\.?\d*%?'
-
-    for match in re.finditer(pattern, text_no_commas):
+    for match in re.finditer(NUMBER_PATTERN, text_no_commas):
         matched_text = match.group()
         if not matched_text or matched_text == '-':
             continue
@@ -77,6 +88,40 @@ def extract_numbers_with_context(text: str) -> list[tuple[float, str, bool, bool
         numbers_with_context.append((num, context, has_percent, is_negative))
 
     return numbers_with_context
+
+
+def extract_stated_units(text: str) -> list[str | None]:
+    """
+    Get the unit written directly after each number, or None if there isn't one.
+
+    Results are in the same order as extract_numbers_with_context. Unlike
+    detect_unit_in_context, this never picks up a unit belonging to a nearby
+    number (e.g., "543 million, up from 2 billion" → ['million', 'billion']).
+    """
+    text_no_commas = normalize_text(text).replace(',', '')
+
+    units = []
+    for match in re.finditer(NUMBER_PATTERN, text_no_commas):
+        if match.group().endswith('%'):
+            units.append('percent')
+        elif match.group().endswith('.'):
+            # End of a sentence: the next word is not this number's unit
+            units.append(None)
+        else:
+            unit_match = STATED_UNIT_PATTERN.match(text_no_commas, match.end())
+            units.append(unit_match.lastgroup if unit_match else None)
+
+    return units
+
+
+def units_conflict(gt_unit: str | None, pred_unit: str | None) -> bool:
+    """
+    Check if both sides state a unit and the units differ.
+
+    A missing unit is not a conflict: questions often fix the unit themselves
+    (e.g., "in millions of dollars"), so "543" is accepted for "543 million".
+    """
+    return gt_unit is not None and pred_unit is not None and gt_unit != pred_unit
 
 
 def detect_unit_in_context(context: str) -> tuple[str | None, float]:
@@ -288,12 +333,16 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
         # Extract numbers with context
         gt_numbers_with_context = extract_numbers_with_context(ground_truth)
         pred_numbers_with_context = extract_numbers_with_context(predicted)
+        gt_stated_units = extract_stated_units(ground_truth)
+        pred_stated_units = extract_stated_units(predicted)
     except Exception as e:
         raise ValueError(f"Failed to extract numbers: {e}") from e
 
-    # Get just the numbers for empty checks
-    gt_numbers = [(num, ctx) for num, ctx, _, _ in gt_numbers_with_context]
-    pred_numbers = [(num, ctx) for num, ctx, _, _ in pred_numbers_with_context]
+    # Pair each number with its context and the unit stated right after it
+    gt_numbers = [(num, ctx, stated) for (num, ctx, _, _), stated
+                  in zip(gt_numbers_with_context, gt_stated_units)]
+    pred_numbers = [(num, ctx, stated) for (num, ctx, _, _), stated
+                    in zip(pred_numbers_with_context, pred_stated_units)]
 
     # Case 1: Both have numbers
     if gt_numbers and pred_numbers:
@@ -301,13 +350,13 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
         if len(gt_numbers) > 1:
             # Multi-number answer: ALL GT numbers must appear in prediction
             # Filter out years from predicted numbers first
-            pred_non_years = [(n, c) for n, c in pred_numbers
-                             if not is_likely_year(n) or any(is_likely_year(g) for g, _ in gt_numbers)]
+            pred_non_years = [(n, c, u) for n, c, u in pred_numbers
+                             if not is_likely_year(n) or any(is_likely_year(g) for g, _, _ in gt_numbers)]
 
             matched_gt = []
             unmatched_gt = []
 
-            for gt_val, gt_context in gt_numbers:
+            for gt_val, gt_context, gt_stated in gt_numbers:
                 try:
                     gt_base, gt_unit = normalize_number_with_units(gt_val, gt_context)
                 except Exception as e:
@@ -315,7 +364,7 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
 
                 # Try to find this GT number in predictions
                 found_match = False
-                for pred_val, pred_context in pred_non_years:
+                for pred_val, pred_context, pred_stated in pred_non_years:
                     try:
                         pred_base, pred_unit = normalize_number_with_units(pred_val, pred_context)
                     except Exception as e:
@@ -331,7 +380,7 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
                                 break
                     else:
                         diff_pct = abs(gt_base - pred_base) / abs(gt_base)
-                        if diff_pct <= tolerance:
+                        if diff_pct <= tolerance and not units_conflict(gt_stated, pred_stated):
                             # For multi-number lists, also check text overlap
                             text_matches, _ = check_text_overlap(ground_truth, predicted)
                             if text_matches:
@@ -351,7 +400,7 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
 
         else:
             # Single number answer
-            gt_val, gt_context = gt_numbers[0]
+            gt_val, gt_context, gt_stated = gt_numbers[0]
 
             try:
                 gt_base, gt_unit = normalize_number_with_units(gt_val, gt_context)
@@ -369,8 +418,9 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
             best_match = None
             best_diff = float('inf')
             best_pred_info = None
+            unit_conflict = None
 
-            for pred_val, pred_context in pred_numbers:
+            for pred_val, pred_context, pred_stated in pred_numbers:
                 # Skip likely year numbers only if GT is clearly not a year-related answer
                 if should_filter_years and is_likely_year(pred_val):
                     continue
@@ -400,6 +450,11 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
                     best_pred_info = (pred_base, pred_unit)
 
                 if diff_pct <= tolerance:
+                    # Same number but a different unit (e.g., "543 million" vs "543 billion")
+                    if units_conflict(gt_stated, pred_stated):
+                        unit_conflict = (pred_base, pred_stated)
+                        continue  # Try other numbers in prediction
+
                     # Numeric match found - but check if GT has significant text too
                     text_matches, text_rationale = check_text_overlap(ground_truth, predicted)
                     if not text_matches:
@@ -409,10 +464,12 @@ def fuzzy_match_answer(ground_truth: str, predicted: str, tolerance: float = 0.0
                     return True, f"Numerical match: GT={gt_base} ({gt_unit or 'no unit'}), Pred={pred_base} ({pred_unit or 'no unit'}), Diff={diff_pct*100:.2f}%. {text_rationale}"
 
             # No match found
+            if unit_conflict is not None:
+                return False, f"Unit mismatch: GT={gt_base} ({gt_stated}), Pred={unit_conflict[0]} ({unit_conflict[1]})"
             if best_match is not None:
                 return False, f"No match: GT={gt_base} ({gt_unit or 'no unit'}), Closest={best_pred_info[0]} ({best_pred_info[1] or 'no unit'}), Diff={best_diff*100:.2f}%"
             else:
-                return False, f"No valid numbers found in prediction (filtered out years: {[n for n, _ in pred_numbers[:5]]})"
+                return False, f"No valid numbers found in prediction (filtered out years: {[n for n, _, _ in pred_numbers[:5]]})"
 
     # Case 2: Text-based comparison (case-insensitive, strip whitespace and quotes)
     # For dates and text, must be EXACT match (case-insensitive)
